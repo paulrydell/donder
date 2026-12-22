@@ -73,6 +73,18 @@ impl ChannelMessage {
 type OnMessage = Arc<dyn Fn(&str, ChannelMessage) + Send + Sync>;
 type OnLost = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// macOS tells a program which MIDI ports come and go on the run loop of the
+/// thread that opened MIDI first, and lists stale ports when that thread runs
+/// none. Called on the main thread at startup, whose loop runs as long as the
+/// app does; the client stays open with it.
+pub(crate) fn follow_ports() {
+    static CLIENT: Mutex<Option<MidiInput>> = Mutex::new(None);
+    match MidiInput::new("Donder") {
+        Ok(client) => *lock_unpoisoned(&CLIENT) = Some(client),
+        Err(error) => eprintln!("MIDI is unavailable: {error}"),
+    }
+}
+
 /// The MIDI ports a performance is connected to. Dropping it disconnects
 /// them all.
 pub(crate) struct MidiInputs {

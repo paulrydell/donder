@@ -4,8 +4,9 @@
 //! evaluator, which routes it: live output, the Preview and Donder controllers.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 mod inputs;
 
@@ -26,6 +27,13 @@ use donder_model::{
 };
 use donder_project_io::ProjectSession;
 use inputs::ConsoleInputs;
+
+/// The left pedal's control change.
+const SOFT_PEDAL: u8 = 67;
+/// The control change of the test rig that performs the piano console at a place.
+const PICK_PIANO: u8 = 118;
+/// How long the pedal waits after a step before it can step again.
+const PEDAL_REST: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub(crate) struct PerformService {
@@ -669,6 +677,28 @@ impl DesktopState {
     fn perform_midi(&self, generation: u32, port: &str, message: ChannelMessage) {
         self.offer_midi(port, message);
         let ChannelMessage { channel, message } = message;
+        if let MidiMessage::ControlChange {
+            number: SOFT_PEDAL,
+            value,
+        } = message
+        {
+            // The pedal only steps: the console does not hear it too.
+            if self.step_piano_console(value >= 64) {
+                return;
+            }
+        }
+        if let MidiMessage::ControlChange {
+            number: PICK_PIANO,
+            value,
+        } = message
+            && let Some(state) = self.weak.upgrade()
+        {
+            // Arming takes too long for the MIDI callback.
+            std::thread::spawn(move || {
+                DesktopState(state).perform_piano_console(Some(usize::from(value)));
+            });
+            return;
+        }
         self.route(|performance, time| {
             if performance.generation() != generation {
                 return None;
@@ -740,6 +770,80 @@ impl DesktopState {
             }
             (!events.is_empty()).then_some(events)
         });
+    }
+
+    /// The left pedal going down performs the next of the project's piano
+    /// consoles in place of the one playing, round and round. Says whether a
+    /// piano console is playing, so the pedal is spoken for.
+    fn step_piano_console(&self, down: bool) -> bool {
+        let piano = lock_unpoisoned(&self.perform)
+            .performance
+            .as_ref()
+            .is_some_and(|performance| performance.console.name.starts_with("piano_"));
+        if !piano {
+            return false;
+        }
+        static DOWN: Mutex<(bool, Option<Instant>)> = Mutex::new((false, None));
+        {
+            let mut pedal = lock_unpoisoned(&DOWN);
+            let pressed = down && !pedal.0;
+            pedal.0 = down;
+            // A pedal rattles as it passes its halfway point.
+            if !pressed || pedal.1.is_some_and(|last| last.elapsed() < PEDAL_REST) {
+                return true;
+            }
+            pedal.1 = Some(Instant::now());
+        }
+        let Some(state) = self.weak.upgrade() else {
+            return true;
+        };
+        // Arming takes too long for the MIDI callback.
+        std::thread::spawn(move || DesktopState(state).perform_piano_console(None));
+        true
+    }
+
+    /// Perform the piano console at `pick`, or the one after the one playing.
+    fn perform_piano_console(&self, pick: Option<usize>) {
+        let Some(session) = self.project_session() else {
+            return;
+        };
+        let pianos = project_consoles(&session)
+            .into_iter()
+            .filter(|console| console.name.starts_with("piano_"))
+            .collect::<Vec<_>>();
+        let started = Instant::now();
+        let stepped = {
+            let mut perform = lock_unpoisoned(&self.perform);
+            let Some(current) = perform.performance.as_ref() else {
+                return;
+            };
+            let playing = current.console.index;
+            let Some(place) = pianos.iter().position(|console| console.index == playing) else {
+                return;
+            };
+            let next = pianos[pick.unwrap_or(place + 1) % pianos.len()].clone();
+            let Some((&id, _)) = session
+                .project()
+                .reusable::<donder_model::Console>()
+                .get_index(next.index as usize)
+            else {
+                return;
+            };
+            let name = next.name.clone();
+            self.arm_performance(&mut perform, &session, id, next, true)
+                .map(|()| name)
+        };
+        match stepped {
+            Ok(name) => {
+                eprintln!("Pedal: {name} after {} ms", started.elapsed().as_millis());
+                self.preview_wake.notify();
+                self.restart_live_output();
+                self.schedule_device_reconcile();
+            }
+            Err(error) => {
+                self.update_snapshot(|snapshot| snapshot.status = error);
+            }
+        }
     }
 
     /// A port that went away while performance `generation` plays: the notes

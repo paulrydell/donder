@@ -52,6 +52,7 @@ fn run_desktop() -> Result<(), tauri::Error> {
         })
         .setup(move |app| {
             bindings.mount_events(app);
+            midi::follow_ports();
             let handle = app.handle().clone();
             let analysis_app = handle.clone();
             let state = desktop_state::DesktopState::new(move |snapshot| {
