@@ -19,7 +19,9 @@ use donder_editor::dto::{
     AudioTransportState, PerformButton, PerformConsole, PerformMidi, PerformOsc, PerformSession,
     PerformSnapshot,
 };
-use donder_language::{ConsoleEvent, time::SampleTime, time::sample_time_seconds_f32};
+use donder_language::{
+    ConsoleEvent, InputHappening, time::SampleTime, time::sample_time_seconds_f32,
+};
 use donder_model::Retain;
 use donder_model::{
     AxisInput, ButtonInput, ConsoleId, InputControlKind, InputDevice, InputDeviceId, InputDriver,
@@ -34,6 +36,18 @@ const SOFT_PEDAL: u8 = 67;
 const PICK_PIANO: u8 = 118;
 /// How long the pedal waits after a step before it can step again.
 const PEDAL_REST: Duration = Duration::from_millis(250);
+
+/// What a performance takes over from the one in progress.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carry {
+    /// Nothing: a new session.
+    Nothing,
+    /// The open ports and where each axis stands, in a new session: no press
+    /// or mark from before it.
+    Axes,
+    /// The open ports, the clock and every input so far.
+    Session,
+}
 
 #[derive(Default)]
 pub(crate) struct PerformService {
@@ -331,7 +345,13 @@ impl DesktopState {
         self.end_learning(None);
         {
             let mut perform = lock_unpoisoned(&self.perform);
-            self.arm_performance(&mut perform, &session, console_id, described, false)?;
+            self.arm_performance(
+                &mut perform,
+                &session,
+                console_id,
+                described,
+                Carry::Nothing,
+            )?;
         }
         self.preview_wake.notify();
         // Output that is on plays the new performance in place of what it played.
@@ -341,17 +361,18 @@ impl DesktopState {
     }
 
     /// Arm the console `console_id` and make it the performance.
-    /// `carry` continues the performance in progress, as one armed again after an
-    /// edit: on its clock, with its inputs replayed into the new routing, and
-    /// with its open MIDI and OSC ports when it wants the same ones. A
-    /// performance that cannot be armed leaves the one in progress as it was.
+    /// [`Carry::Session`] continues the performance in progress, as one armed
+    /// again after an edit: on its clock, with its inputs replayed into the new
+    /// routing. Its open MIDI and OSC ports stay when the new one wants the
+    /// same ones. A performance that cannot be armed leaves the one in progress
+    /// as it was.
     fn arm_performance(
         &self,
         perform: &mut PerformService,
         session: &ProjectSession,
         console_id: ConsoleId,
         described: PerformConsole,
-        carry: bool,
+        carry: Carry,
     ) -> Result<(), String> {
         let project = session.project();
         let selected = project
@@ -441,10 +462,10 @@ impl DesktopState {
             }
         }
         // Nothing can fail from here on, so the performance in progress can go.
-        let previous = if carry {
-            perform.performance.take()
-        } else {
+        let previous = if carry == Carry::Nothing {
             None
+        } else {
+            perform.performance.take()
         };
         let generation = self.next_playing_generation();
         let mut midi_wanted = midi
@@ -515,6 +536,18 @@ impl DesktopState {
         }
 
         let (clock, midi_held, midi_ports, events) = match carried {
+            Some(previous) if carry == Carry::Axes => {
+                let events = inputs.resume(
+                    previous.inputs.controls(),
+                    &standing_axes(&previous.playing.events),
+                );
+                (
+                    PlayClock::Session(SessionClock::start(prepared.duration())),
+                    HashMap::new(),
+                    previous.midi_ports,
+                    events,
+                )
+            }
             Some(previous) => {
                 let events = inputs.resume(previous.inputs.controls(), &previous.playing.events);
                 // A press a port holds stays held, under the control's new place.
@@ -604,7 +637,7 @@ impl DesktopState {
                 return;
             };
             let described = perform_console(session, index as u32, id);
-            self.arm_performance(&mut perform, session, id, described, true)
+            self.arm_performance(&mut perform, session, id, described, Carry::Session)
         };
         match rearmed {
             Ok(()) => {
@@ -830,7 +863,7 @@ impl DesktopState {
                 return;
             };
             let name = next.name.clone();
-            self.arm_performance(&mut perform, &session, id, next, true)
+            self.arm_performance(&mut perform, &session, id, next, Carry::Axes)
                 .map(|()| name)
         };
         match stepped {
@@ -1007,6 +1040,28 @@ fn project_consoles(session: &ProjectSession) -> Vec<PerformConsole> {
         .zip(0..)
         .map(|(&id, index)| perform_console(session, index, id))
         .collect()
+}
+
+/// The last move of each axis in `events`, at the start of a session.
+fn standing_axes(events: &[ConsoleEvent]) -> Vec<ConsoleEvent> {
+    let mut axes: Vec<ConsoleEvent> = Vec::new();
+    for event in events {
+        if event.input.happening != InputHappening::Move {
+            continue;
+        }
+        let event = ConsoleEvent {
+            time: SampleTime::from_ticks(0),
+            ..*event
+        };
+        match axes
+            .iter_mut()
+            .find(|axis| axis.input.control == event.input.control)
+        {
+            Some(axis) => *axis = event,
+            None => axes.push(event),
+        }
+    }
+    axes
 }
 
 /// The project's `index`th console as Perform names it.
